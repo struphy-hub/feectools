@@ -206,13 +206,6 @@ def test_solver_tridiagonal(n, p, dtype, solver, verbose=False):
 
 # ===============================================================================
 # SCRIPT FUNCTIONALITY
-#===============================================================================
-
-if __name__ == "__main__":
-    import sys
-    pytest.main( sys.argv )
-
-
 
 class _VariablePreconditioner:
     """A preconditioner that changes from one application to the next: a few steps of an inner Krylov solve on A
@@ -278,3 +271,16 @@ def test_flexible_solvers_variable_preconditioner(solver, kwargs):
     plain.dot(b)
     assert plain.get_info()['success']
     assert info['niter'] < plain.get_info()['niter']
+
+    # changing the size option later reallocates the buffers
+    solv.set_options(**{'truncation' if solver == 'fcg' else 'restart': 7}, x0=V.zeros())
+    solv.dot(b)
+    assert solv.get_info()['success']
+
+
+#===============================================================================
+
+if __name__ == "__main__":
+    import sys
+    pytest.main( sys.argv )
+

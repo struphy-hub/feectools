@@ -2142,8 +2142,10 @@ class FlexibleConjugateGradient(InverseLinearOperator):
     of PCG, which assumes a fixed symmetric preconditioner. For a fixed symmetric positive-definite preconditioner
     the iterates are those of PCG (in exact arithmetic).
 
-    Each iteration costs one application of A and of the preconditioner, and ``truncation + 2`` inner products;
-    ``2 truncation + 4`` vectors are stored.
+    Each iteration costs one application of A and of the preconditioner and ``truncation + 3`` inner products (in
+    three reductions); ``2 truncation + 5`` vectors are stored. ``niter`` in the info is the number of iterations
+    (applications of A after the initial residual; :class:`PConjugateGradient` reports one more for the same
+    iterates). Real data only.
 
     Parameters
     ----------
@@ -2192,9 +2194,9 @@ class FlexibleConjugateGradient(InverseLinearOperator):
         else:
             assert isinstance(pc, LinearOperator)
 
+        assert np.issubdtype(np.dtype(self.domain.dtype), np.floating), "FlexibleConjugateGradient: real data only."
         self._tmps = {key: self.domain.zeros() for key in ("v", "r", "z")}
-        # search directions p_j and A p_j (a ring of truncation + 1 pairs)
-        self._dirs = [(self.codomain.zeros(), self.domain.zeros()) for _ in range(truncation + 1)]
+        self._dirs = []
         self._info = None
 
     def solve(self, b, out=None):
@@ -2228,6 +2230,10 @@ class FlexibleConjugateGradient(InverseLinearOperator):
         if out is not None:
             assert isinstance(out, Vector)
             assert out.space is self._codomain
+
+        # search directions p_j and A p_j: a ring of truncation + 1 pairs (allocated here, as the option may change)
+        if len(self._dirs) != m + 1:
+            self._dirs = [(self.codomain.zeros(), self.domain.zeros()) for _ in range(m + 1)]
 
         x = options["x0"].copy(out=out)
         v = self._tmps["v"]
@@ -2308,8 +2314,8 @@ class FGMRES(InverseLinearOperator):
     x += Z y minimizes the residual over their span (Saad 1993). With a fixed preconditioner this is right
     preconditioned GMRES. The residual norm is monitored with Givens rotations (no extra application of A).
 
-    Each step costs one application of A and of the preconditioner and j + 2 inner products in step j;
-    ``2 restart + 3`` vectors are stored.
+    Each step costs one application of A and of the preconditioner and j + 2 inner products in step j, plus one
+    application of A per cycle for the true residual; ``2 restart + 2`` vectors are stored. Real data only.
 
     Parameters
     ----------
@@ -2356,9 +2362,10 @@ class FGMRES(InverseLinearOperator):
         else:
             assert isinstance(pc, LinearOperator)
 
+        assert np.issubdtype(np.dtype(self.domain.dtype), np.floating), "FGMRES: real data only."
         self._r = self.domain.zeros()
-        self._V = [self.domain.zeros() for _ in range(restart + 1)]
-        self._Z = [self.codomain.zeros() for _ in range(restart)]
+        self._V = []
+        self._Z = []
         self._info = None
 
     def solve(self, b, out=None):
@@ -2392,6 +2399,11 @@ class FGMRES(InverseLinearOperator):
         if out is not None:
             assert isinstance(out, Vector)
             assert out.space is self._codomain
+
+        # Krylov basis and preconditioned vectors (allocated here, as the option may change)
+        if len(self._Z) != m:
+            self._V = [self.domain.zeros() for _ in range(m + 1)]
+            self._Z = [self.codomain.zeros() for _ in range(m)]
 
         x = options["x0"].copy(out=out)
         r = self._r
