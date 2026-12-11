@@ -434,7 +434,8 @@ class PConjugateGradient(InverseLinearOperator):
             template = "| {:7d} | {:19.2e} |"
             print( template.format(1, sqrt(_host(nrmr_sqr))))
 
-        # Iterate to convergence
+        # Iterate to convergence (k = 1 is the initial residual, also the count for maxiter = 1)
+        k = 1
         for k in range(2, maxiter+1):
 
             # the only copy to the host per iteration (with device vectors)
@@ -570,6 +571,8 @@ class PConjugateGradientSingleReduction(PConjugateGradient):
 
         beta = 0.0
         alpha = 0.0
+        # k = 1 is the initial residual, also the count for maxiter = 1
+        k = 1
         for k in range(2, maxiter+1):
 
             if nrmr_sqr < tol_sqr:
@@ -2295,8 +2298,8 @@ class FlexibleConjugateGradient(InverseLinearOperator):
                 A.dot(p, out=q)
                 pq, pr = _inner_products((p, q), (p, r))
                 pq, pr = pq.real, pr.real
-                if pq <= 0.0:
-                    # A (or the preconditioner) not positive definite: restart from the true residual
+                if not pq > 0.0:
+                    # A (or the preconditioner) not positive definite, or not finite: restart from the true residual
                     break
                 alpha = pr / pq
                 x.mul_iadd(alpha, p)

@@ -333,6 +333,52 @@ def test_fcg_restart_after_breakdown(truncation):
     assert abs(true - info['res_norm']) <= 1e-6 * info['res_norm'] + 1e-14
 
 
+def test_fcg_stops_on_nan_preconditioner():
+    """A preconditioner that returns NaN (e.g. a broken-down inner solve) is a breakdown: FCG keeps the iterate,
+    finds no reduction of the true residual and stops at once, without success (instead of running to maxiter)."""
+    from feectools.linalg.basic import LinearOperator
+
+    V, A, xe = define_data(60, 3, [1, 6.2, -1])
+    b = A @ xe
+
+    class _NaN(LinearOperator):
+        domain = V
+        codomain = V
+        dtype = V.dtype
+
+        def dot(self, v, out=None):
+            out = V.zeros() if out is None else out
+            out._data[...] = xp.nan
+            return out
+
+        def tosparse(self):
+            raise NotImplementedError
+
+        def toarray(self):
+            raise NotImplementedError
+
+        def transpose(self, conjugate=False):
+            return self
+
+    solv = inverse(A, 'fcg', pc=_NaN(), tol=1e-10, maxiter=500)
+    x = solv.dot(b)
+    info = solv.get_info()
+    assert not info['success'], info
+    assert info['niter'] <= 2, info
+    assert xp.isfinite(info['res_norm'])
+    assert xp.all(xp.isfinite(x.toarray()))
+
+
+@pytest.mark.parametrize('solver', ['pcg', 'pcg_sr'])
+def test_pcg_maxiter_one(solver):
+    """maxiter = 1 (only the initial residual) is a valid option."""
+    V, A, xe = define_data(20, 2, [1, 6.2, -1])
+    b = A @ xe
+    solv = inverse(A, solver, pc=A.diagonal(inverse=True), tol=1e-10, maxiter=1)
+    solv.dot(b)
+    assert solv.get_info()['niter'] == 1
+
+
 def test_fcg_reports_true_residual():
     """Ill-conditioned matrix and a tolerance near the attainable accuracy: the recursive residual drifts from the
     true residual, and FCG reports success only if the true residual meets the tolerance (restarting from it if
