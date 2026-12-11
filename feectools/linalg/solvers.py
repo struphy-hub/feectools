@@ -434,7 +434,8 @@ class PConjugateGradient(InverseLinearOperator):
             template = "| {:7d} | {:19.2e} |"
             print( template.format(1, sqrt(_host(nrmr_sqr))))
 
-        # Iterate to convergence
+        # Iterate to convergence (k = 1 is the initial residual, also the count for maxiter = 1)
+        k = 1
         for k in range(2, maxiter+1):
 
             # the only copy to the host per iteration (with device vectors)
@@ -570,6 +571,8 @@ class PConjugateGradientSingleReduction(PConjugateGradient):
 
         beta = 0.0
         alpha = 0.0
+        # k = 1 is the initial residual, also the count for maxiter = 1
+        k = 1
         for k in range(2, maxiter+1):
 
             if nrmr_sqr < tol_sqr:
@@ -2147,6 +2150,14 @@ class FlexibleConjugateGradient(InverseLinearOperator):
     (applications of A after the initial residual; :class:`PConjugateGradient` reports one more for the same
     iterates). Real data only.
 
+    Restarts from the true residual: the iterations update the residual recursively, which can drift far from the
+    true residual b - A x when the preconditioner is inexact (e.g. an inner solve that breaks down). When the
+    recursive residual meets the tolerance, or on a breakdown (non-positive p . A p), the true residual is computed
+    (one application of A); if it does not meet the tolerance, the iteration restarts from it with the previous
+    directions discarded (like the cycles of :class:`FGMRES`). It stops without success if a restart does not at
+    least halve the true residual (stagnation) or after ``maxiter`` iterations in total. ``success`` and
+    ``res_norm`` in the info always refer to the true residual; ``nrestart`` is the number of restarts.
+
     Parameters
     ----------
     A : feectools.linalg.basic.LinearOperator
@@ -2240,11 +2251,6 @@ class FlexibleConjugateGradient(InverseLinearOperator):
         r = self._tmps["r"]
         z = self._tmps["z"]
 
-        # r = b - A x
-        A.dot(x, out=v)
-        b.copy(out=r)
-        r -= v
-        nrmr_sqr = _host(r.inner(r)).real
         tol_sqr = tol**2
 
         if verbose:
@@ -2253,46 +2259,68 @@ class FlexibleConjugateGradient(InverseLinearOperator):
             print("+ Iter. # | L2-norm of residual |")
             print("+---------+---------------------+")
             template = "| {:7d} | {:19.2e} |"
-            print(template.format(0, sqrt(nrmr_sqr)))
 
-        # previous directions: (p_j, A p_j, p_j . A p_j), most recent last
-        stored = []
         k = 0
-        while k < maxiter and nrmr_sqr >= tol_sqr:
-            k += 1
-            pc.dot(r, out=z)
-
-            # new direction p = z - sum_j (z . A p_j) / (p_j . A p_j) p_j, in the free slot of the ring
-            used = {id(pj) for pj, _, _ in stored}
-            p, q = next((pj, qj) for pj, qj in self._dirs if id(pj) not in used)
-            z.copy(out=p)
-            if stored:
-                coeffs = _inner_products(*[(z, qj) for _, qj, _ in stored])
-                for (pj, _, pqj), c in zip(stored, coeffs):
-                    p.mul_iadd(-c / pqj, pj)
-
-            A.dot(p, out=q)
-            pq, pr = _inner_products((p, q), (p, r))
-            pq, pr = pq.real, pr.real
-            if pq <= 0.0:
-                # A (or the preconditioner) not positive definite: stop with the current iterate
-                break
-            alpha = pr / pq
-            x.mul_iadd(alpha, p)
-            r.mul_iadd(-alpha, q)
+        nrestart = 0
+        nrmr_sqr_start = None
+        while True:
+            # true residual r = b - A x (at the start, and after the recursive residual has converged or broken down)
+            A.dot(x, out=v)
+            b.copy(out=r)
+            r -= v
             nrmr_sqr = _host(r.inner(r)).real
-
-            stored.append((p, q, pq))
-            if len(stored) > m:
-                stored.pop(0)
-
             if verbose:
-                print(template.format(k, sqrt(nrmr_sqr)))
+                print(template.format(k, sqrt(nrmr_sqr)) + ("" if nrmr_sqr_start is None else " (true residual)"))
+            if nrmr_sqr < tol_sqr or nrmr_sqr == 0.0 or k >= maxiter:
+                break
+            if nrmr_sqr_start is not None:
+                if not nrmr_sqr < 0.25 * nrmr_sqr_start:
+                    # the last cycle did not halve the true residual: stagnation
+                    break
+                nrestart += 1
+            nrmr_sqr_start = nrmr_sqr
+
+            # previous directions: (p_j, A p_j, p_j . A p_j), most recent last (discarded at a restart)
+            stored = []
+            while k < maxiter:
+                k += 1
+                pc.dot(r, out=z)
+
+                # new direction p = z - sum_j (z . A p_j) / (p_j . A p_j) p_j, in the free slot of the ring
+                used = {id(pj) for pj, _, _ in stored}
+                p, q = next((pj, qj) for pj, qj in self._dirs if id(pj) not in used)
+                z.copy(out=p)
+                if stored:
+                    coeffs = _inner_products(*[(z, qj) for _, qj, _ in stored])
+                    for (pj, _, pqj), c in zip(stored, coeffs):
+                        p.mul_iadd(-c / pqj, pj)
+
+                A.dot(p, out=q)
+                pq, pr = _inner_products((p, q), (p, r))
+                pq, pr = pq.real, pr.real
+                if not pq > 0.0:
+                    # A (or the preconditioner) not positive definite, or not finite: restart from the true residual
+                    break
+                alpha = pr / pq
+                x.mul_iadd(alpha, p)
+                r.mul_iadd(-alpha, q)
+                nrmr_sqr = _host(r.inner(r)).real
+
+                stored.append((p, q, pq))
+                if len(stored) > m:
+                    stored.pop(0)
+
+                if verbose:
+                    print(template.format(k, sqrt(nrmr_sqr)))
+
+                if nrmr_sqr < tol_sqr:
+                    break
 
         if verbose:
             print("+---------+---------------------+")
 
-        self._info = {'niter': k, 'success': nrmr_sqr < tol_sqr, 'res_norm': sqrt(nrmr_sqr)}
+        self._info = {'niter': k, 'success': nrmr_sqr < tol_sqr or nrmr_sqr == 0.0, 'res_norm': sqrt(nrmr_sqr),
+                      'nrestart': nrestart}
 
         if options["recycle"]:
             x.copy(out=self._options["x0"])

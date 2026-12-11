@@ -266,6 +266,8 @@ def test_flexible_solvers_variable_preconditioner(solver, kwargs):
     assert pc.calls >= info['niter']
     err = (A @ x - b).toarray()
     assert xp.linalg.norm(err) < 1e-9
+    # the reported residual is the true residual
+    assert abs(xp.linalg.norm(err) - info['res_norm']) <= 1e-6 * info['res_norm'] + 1e-14
 
     plain = inverse(A, solver, tol=1e-10, maxiter=500, **kwargs)
     plain.dot(b)
@@ -276,6 +278,123 @@ def test_flexible_solvers_variable_preconditioner(solver, kwargs):
     solv.set_options(**{'truncation' if solver == 'fcg' else 'restart': 7}, x0=V.zeros())
     solv.dot(b)
     assert solv.get_info()['success']
+
+
+class _ZeroOnceIdentity:
+    """Identity preconditioner, except that its ``zero_call``-th application returns zero (a breakdown of the
+    search direction, p . A p = 0)."""
+
+    def __init__(self, V, zero_call):
+        from feectools.linalg.basic import LinearOperator
+
+        self.calls = 0
+        outer = self
+
+        class _Op(LinearOperator):
+            domain = V
+            codomain = V
+            dtype = V.dtype
+
+            def dot(self, v, out=None):
+                outer.calls += 1
+                if out is None:
+                    out = V.zeros()
+                v.copy(out=out)
+                if outer.calls == zero_call:
+                    out *= 0.0
+                return out
+
+            def tosparse(self):
+                raise NotImplementedError
+
+            def toarray(self):
+                raise NotImplementedError
+
+            def transpose(self, conjugate=False):
+                return self
+
+        self.op = _Op()
+
+
+@pytest.mark.parametrize('truncation', [1, 3])
+def test_fcg_restart_after_breakdown(truncation):
+    """A breakdown of the search direction (here a zero preconditioned residual) makes FCG restart from the true
+    residual instead of stopping without success."""
+    V, A, xe = define_data(60, 3, [1, 6.2, -1])
+    b = A @ xe
+    pc = _ZeroOnceIdentity(V, zero_call=3)
+    solv = inverse(A, 'fcg', pc=pc.op, tol=1e-10, maxiter=500, truncation=truncation)
+    x = solv.dot(b)
+    info = solv.get_info()
+    assert info['success'], info
+    assert info['nrestart'] == 1, info
+    true = xp.linalg.norm((A @ x - b).toarray())
+    assert true < 1e-10
+    assert abs(true - info['res_norm']) <= 1e-6 * info['res_norm'] + 1e-14
+
+
+def test_fcg_stops_on_nan_preconditioner():
+    """A preconditioner that returns NaN (e.g. a broken-down inner solve) is a breakdown: FCG keeps the iterate,
+    finds no reduction of the true residual and stops at once, without success (instead of running to maxiter)."""
+    from feectools.linalg.basic import LinearOperator
+
+    V, A, xe = define_data(60, 3, [1, 6.2, -1])
+    b = A @ xe
+
+    class _NaN(LinearOperator):
+        domain = V
+        codomain = V
+        dtype = V.dtype
+
+        def dot(self, v, out=None):
+            out = V.zeros() if out is None else out
+            out._data[...] = xp.nan
+            return out
+
+        def tosparse(self):
+            raise NotImplementedError
+
+        def toarray(self):
+            raise NotImplementedError
+
+        def transpose(self, conjugate=False):
+            return self
+
+    solv = inverse(A, 'fcg', pc=_NaN(), tol=1e-10, maxiter=500)
+    x = solv.dot(b)
+    info = solv.get_info()
+    assert not info['success'], info
+    assert info['niter'] <= 2, info
+    assert xp.isfinite(info['res_norm'])
+    assert xp.all(xp.isfinite(x.toarray()))
+
+
+@pytest.mark.parametrize('solver', ['pcg', 'pcg_sr'])
+def test_pcg_maxiter_one(solver):
+    """maxiter = 1 (only the initial residual) is a valid option."""
+    V, A, xe = define_data(20, 2, [1, 6.2, -1])
+    b = A @ xe
+    solv = inverse(A, solver, pc=A.diagonal(inverse=True), tol=1e-10, maxiter=1)
+    solv.dot(b)
+    assert solv.get_info()['niter'] == 1
+
+
+def test_fcg_reports_true_residual():
+    """Ill-conditioned matrix and a tolerance near the attainable accuracy: the recursive residual drifts from the
+    true residual, and FCG reports success only if the true residual meets the tolerance (restarting from it if
+    needed); the reported residual is the true one."""
+    n = 1000
+    V, A, _ = define_data(n, 1, [1.0, 2.0, -1.0])
+    xe = V.zeros()
+    xe[:] = 1.0
+    b = A @ xe
+    tol = 1e-14 * xp.sqrt(b.inner(b))
+    solv = inverse(A, 'fcg', tol=tol, maxiter=5 * n)
+    x = solv.dot(b)
+    info = solv.get_info()
+    true = xp.linalg.norm((A @ x - b).toarray())
+    assert abs(true - info['res_norm']) <= 1e-6 * info['res_norm']
+    assert info['success'] == (true < tol), (info, true, tol)
 
 
 #===============================================================================
