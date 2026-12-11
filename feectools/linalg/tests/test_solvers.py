@@ -59,7 +59,7 @@ def define_data(n, p, matrix_data, dtype=float):
 @pytest.mark.parametrize( 'n', [5, 10, 13] )
 @pytest.mark.parametrize('p', [2, 3])
 @pytest.mark.parametrize('dtype', [float])
-@pytest.mark.parametrize('solver', ['cg', 'pcg', 'pcg_sr', 'bicg', 'bicgstab', 'pbicgstab', 'minres', 'lsmr', 'gmres'])
+@pytest.mark.parametrize('solver', ['cg', 'pcg', 'pcg_sr', 'bicg', 'bicgstab', 'pbicgstab', 'minres', 'lsmr', 'gmres', 'fcg', 'fgmres'])
 
 def test_solver_tridiagonal(n, p, dtype, solver, verbose=False):
 
@@ -76,13 +76,13 @@ def test_solver_tridiagonal(n, p, dtype, solver, verbose=False):
         if solver == 'pbicgstab' and dtype == complex:
             # pbicgstab only works for real matrices
             return
-    elif solver == 'gmres':
+    elif solver in ['gmres', 'fgmres']:
         if dtype==complex:
             diagonals = [-7-2j,-6-2j,-1-10j]
         else:
             diagonals = [-7,-1,-3]
 
-    if solver in ['cg', 'pcg', 'pcg_sr', 'minres']:
+    if solver in ['cg', 'pcg', 'pcg_sr', 'minres', 'fcg']:
         # pcg runs with Jacobi preconditioner
         V, A, xe = define_data_hermitian(n, p, dtype=dtype)
         if solver == 'minres' and dtype == complex:
@@ -106,7 +106,7 @@ def test_solver_tridiagonal(n, p, dtype, solver, verbose=False):
         print()
 
     #Create the solvers
-    if solver in ['pcg', 'pcg_sr', 'pbicgstab']:
+    if solver in ['pcg', 'pcg_sr', 'pbicgstab', 'fcg', 'fgmres']:
         pc = A.diagonal(inverse=True)
         solv = inverse(A, solver, pc=pc, tol=1e-13, verbose=verbose, recycle=True)
     else:
@@ -206,8 +206,81 @@ def test_solver_tridiagonal(n, p, dtype, solver, verbose=False):
 
 # ===============================================================================
 # SCRIPT FUNCTIONALITY
+
+class _VariablePreconditioner:
+    """A preconditioner that changes from one application to the next: a few steps of an inner Krylov solve on A
+    (``pcg`` with the Jacobi preconditioner, or ``gmres``), i.e. a nonlinear approximation of the inverse of A."""
+
+    def __init__(self, A, nsteps, solver):
+        from feectools.linalg.basic import LinearOperator
+
+        self.calls = 0
+        kwargs = {"pc": A.diagonal(inverse=True)} if solver == "pcg" else {}
+        inner = inverse(A, solver, tol=1e-14, maxiter=nsteps, **kwargs)
+        outer = self
+
+        class _Op(LinearOperator):
+            domain = A.domain
+            codomain = A.codomain
+            dtype = A.dtype
+
+            def dot(self, v, out=None):
+                outer.calls += 1
+                y = inner.dot(v)
+                if out is not None:
+                    y.copy(out=out)
+                    return out
+                return y
+
+            def tosparse(self):
+                raise NotImplementedError
+
+            def toarray(self):
+                raise NotImplementedError
+
+            def transpose(self, conjugate=False):
+                return self
+
+        self.op = _Op()
+
+
+@pytest.mark.parametrize('solver, kwargs', [('fcg', {}), ('fcg', {'truncation': 3}), ('fgmres', {}),
+                                            ('fgmres', {'restart': 5})])
+def test_flexible_solvers_variable_preconditioner(solver, kwargs):
+    """The flexible solvers converge with a preconditioner that is itself a few steps of an inner Krylov solve (a
+    nonlinear, varying approximation of the inverse), in fewer outer iterations than without preconditioner."""
+    n, p = 60, 3
+    if solver == 'fcg':
+        # symmetric positive definite: -1 off the diagonal, 6.2 on it
+        V, A, xe = define_data(n, p, [1, 6.2, -1])
+        pc = _VariablePreconditioner(A, nsteps=10, solver='pcg')
+    else:
+        # non-symmetric, diagonally dominant: -1 below, 6.2 on and -0.5 above the diagonal
+        V, A, xe = define_data(n, p, [1, 6.2, -0.5])
+        pc = _VariablePreconditioner(A, nsteps=10, solver='gmres')
+    b = A @ xe
+    solv = inverse(A, solver, pc=pc.op, tol=1e-10, maxiter=500, **kwargs)
+    x = solv.dot(b)
+    info = solv.get_info()
+    assert info['success'], info
+    assert pc.calls >= info['niter']
+    err = (A @ x - b).toarray()
+    assert xp.linalg.norm(err) < 1e-9
+
+    plain = inverse(A, solver, tol=1e-10, maxiter=500, **kwargs)
+    plain.dot(b)
+    assert plain.get_info()['success']
+    assert info['niter'] < plain.get_info()['niter']
+
+    # changing the size option later reallocates the buffers
+    solv.set_options(**{'truncation' if solver == 'fcg' else 'restart': 7}, x0=V.zeros())
+    solv.dot(b)
+    assert solv.get_info()['success']
+
+
 #===============================================================================
 
 if __name__ == "__main__":
     import sys
     pytest.main( sys.argv )
+

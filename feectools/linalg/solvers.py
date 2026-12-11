@@ -25,6 +25,8 @@ __all__ = (
     'MinimumResidual',
     'LSMR',
     'GMRES',
+    'FlexibleConjugateGradient',
+    'FGMRES',
 )
 
 #===============================================================================
@@ -101,7 +103,8 @@ def inverse(A, solver, **kwargs):
 
     solver : str
         Preferred iterative solver. Options are: 'cg', 'pcg', 'pcg_sr', 'bicg',
-        'bicgstab', 'pbicgstab', 'minres', 'lsmr', 'gmres'.
+        'bicgstab', 'pbicgstab', 'minres', 'lsmr', 'gmres', 'fcg', 'fgmres'
+        (the last two accept a preconditioner that changes between applications).
 
     Returns
     -------
@@ -123,6 +126,8 @@ def inverse(A, solver, **kwargs):
         'minres'   : MinimumResidual,
         'lsmr'     : LSMR,
         'gmres'    : GMRES,
+        'fcg'      : FlexibleConjugateGradient,
+        'fgmres'   : FGMRES,
         'uzawa'    : UzawaSolver,
         'schur'    : SchurComplementSolver 
     }
@@ -2119,6 +2124,366 @@ class GMRES(InverseLinearOperator):
         h[k] *= cn[k]
         h[k] += sn[k] * h[k+1]
         h[k+1] = 0. # becomes triangular
+
+    def dot(self, b, out=None):
+        return self.solve(b, out=out)
+
+
+#===============================================================================
+class FlexibleConjugateGradient(InverseLinearOperator):
+    """
+    Flexible Conjugate Gradient (FCG), with a variable preconditioner.
+
+    A LinearOperator subclass. Objects of this class are meant to be created using :func:~`solvers.inverse`.
+    It solves A x = b for a symmetric and positive-definite A, like the preconditioned conjugate gradient method
+    (:class:`PConjugateGradient`), but the preconditioner may change from one application to the next, e.g. an
+    inner iterative solve with a (relative) tolerance. Each new search direction is A-orthogonalized explicitly
+    against the last ``truncation`` directions (FCG(m) of Notay 2000), instead of relying on the short recurrence
+    of PCG, which assumes a fixed symmetric preconditioner. For a fixed symmetric positive-definite preconditioner
+    the iterates are those of PCG (in exact arithmetic).
+
+    Each iteration costs one application of A and of the preconditioner and ``truncation + 3`` inner products (in
+    three reductions); ``2 truncation + 5`` vectors are stored. ``niter`` in the info is the number of iterations
+    (applications of A after the initial residual; :class:`PConjugateGradient` reports one more for the same
+    iterates). Real data only.
+
+    Parameters
+    ----------
+    A : feectools.linalg.basic.LinearOperator
+        Left-hand-side matrix A of the linear system (symmetric and positive definite).
+
+    pc : feectools.linalg.basic.LinearOperator
+        Preconditioner, approximating the inverse of A (optional); its ``dot`` may differ between calls, but each
+        application should be (close to) symmetric positive definite.
+
+    x0 : feectools.linalg.basic.Vector
+        First guess of solution for iterative solver (optional).
+
+    tol : float
+        Absolute tolerance for L2-norm of residual r = A x - b. (Default: 1e-6)
+
+    maxiter : int
+        Maximum number of iterations. (Default: 1000)
+
+    verbose : bool
+        If True, the L2-norm of the residual r is printed at each iteration. (Default: False)
+
+    recycle : bool
+        If True, a copy of the output is stored in x0 to speed up consecutive calculations of slightly altered
+        linear systems. (Default: False)
+
+    truncation : int
+        Number m of previous search directions against which each new direction is A-orthogonalized (m >= 1).
+        (Default: 1)
+
+    References
+    ----------
+    Y. Notay, Flexible conjugate gradients, SIAM J. Sci. Comput. 22(4), 1444-1460 (2000),
+    `doi:10.1137/S1064827599362314 <https://doi.org/10.1137/S1064827599362314>`_.
+    """
+    def __init__(self, A, *, pc=None, x0=None, tol=1e-6, maxiter=1000, verbose=False, recycle=False, truncation=1):
+
+        assert isinstance(truncation, int) and truncation >= 1, f"truncation must be an int >= 1, got {truncation}."
+        self._options = {"x0": x0, "pc": pc, "tol": tol, "maxiter": maxiter, "verbose": verbose, "recycle": recycle,
+                         "truncation": truncation}
+
+        super().__init__(A, **self._options)
+
+        if pc is None:
+            self._options['pc'] = IdentityOperator(self.domain)
+        else:
+            assert isinstance(pc, LinearOperator)
+
+        assert np.issubdtype(np.dtype(self.domain.dtype), np.floating), "FlexibleConjugateGradient: real data only."
+        self._tmps = {key: self.domain.zeros() for key in ("v", "r", "z")}
+        self._dirs = []
+        self._info = None
+
+    def solve(self, b, out=None):
+        """
+        Solve A x = b with the flexible conjugate gradient method.
+        Info can be accessed using get_info(), see :func:~`basic.InverseLinearOperator.get_info`.
+
+        Parameters
+        ----------
+        b : feectools.linalg.basic.Vector
+            Right-hand-side vector of linear system.
+
+        out : feectools.linalg.basic.Vector | NoneType
+            The output vector, or None (optional).
+
+        Returns
+        -------
+        x : feectools.linalg.basic.Vector
+            Numerical solution of the linear system.
+        """
+        A = self._A
+        options = self._options
+        pc = options["pc"]
+        tol = options["tol"]
+        maxiter = options["maxiter"]
+        verbose = options["verbose"]
+        m = options["truncation"]
+
+        assert isinstance(b, Vector)
+        assert b.space is self._domain
+        if out is not None:
+            assert isinstance(out, Vector)
+            assert out.space is self._codomain
+
+        # search directions p_j and A p_j: a ring of truncation + 1 pairs (allocated here, as the option may change)
+        if len(self._dirs) != m + 1:
+            self._dirs = [(self.codomain.zeros(), self.domain.zeros()) for _ in range(m + 1)]
+
+        x = options["x0"].copy(out=out)
+        v = self._tmps["v"]
+        r = self._tmps["r"]
+        z = self._tmps["z"]
+
+        # r = b - A x
+        A.dot(x, out=v)
+        b.copy(out=r)
+        r -= v
+        nrmr_sqr = _host(r.inner(r)).real
+        tol_sqr = tol**2
+
+        if verbose:
+            print("Flexible CG solver:")
+            print("+---------+---------------------+")
+            print("+ Iter. # | L2-norm of residual |")
+            print("+---------+---------------------+")
+            template = "| {:7d} | {:19.2e} |"
+            print(template.format(0, sqrt(nrmr_sqr)))
+
+        # previous directions: (p_j, A p_j, p_j . A p_j), most recent last
+        stored = []
+        k = 0
+        while k < maxiter and nrmr_sqr >= tol_sqr:
+            k += 1
+            pc.dot(r, out=z)
+
+            # new direction p = z - sum_j (z . A p_j) / (p_j . A p_j) p_j, in the free slot of the ring
+            used = {id(pj) for pj, _, _ in stored}
+            p, q = next((pj, qj) for pj, qj in self._dirs if id(pj) not in used)
+            z.copy(out=p)
+            if stored:
+                coeffs = _inner_products(*[(z, qj) for _, qj, _ in stored])
+                for (pj, _, pqj), c in zip(stored, coeffs):
+                    p.mul_iadd(-c / pqj, pj)
+
+            A.dot(p, out=q)
+            pq, pr = _inner_products((p, q), (p, r))
+            pq, pr = pq.real, pr.real
+            if pq <= 0.0:
+                # A (or the preconditioner) not positive definite: stop with the current iterate
+                break
+            alpha = pr / pq
+            x.mul_iadd(alpha, p)
+            r.mul_iadd(-alpha, q)
+            nrmr_sqr = _host(r.inner(r)).real
+
+            stored.append((p, q, pq))
+            if len(stored) > m:
+                stored.pop(0)
+
+            if verbose:
+                print(template.format(k, sqrt(nrmr_sqr)))
+
+        if verbose:
+            print("+---------+---------------------+")
+
+        self._info = {'niter': k, 'success': nrmr_sqr < tol_sqr, 'res_norm': sqrt(nrmr_sqr)}
+
+        if options["recycle"]:
+            x.copy(out=self._options["x0"])
+
+        return x
+
+    def dot(self, b, out=None):
+        return self.solve(b, out=out)
+
+#===============================================================================
+class FGMRES(InverseLinearOperator):
+    """
+    Flexible GMRES (FGMRES) with right preconditioning and restarts, for general (non-symmetric) A and a
+    preconditioner that may change from one application to the next.
+
+    A LinearOperator subclass. Objects of this class are meant to be created using :func:~`solvers.inverse`.
+    Within a cycle of at most ``restart`` steps, the Arnoldi process builds an orthonormal basis V of the Krylov
+    space of A P (modified Gram-Schmidt); the preconditioned vectors z_j = P v_j are stored, and the update
+    x += Z y minimizes the residual over their span (Saad 1993). With a fixed preconditioner this is right
+    preconditioned GMRES. The residual norm is monitored with Givens rotations (no extra application of A).
+
+    Each step costs one application of A and of the preconditioner and j + 2 inner products in step j, plus one
+    application of A per cycle for the true residual; ``2 restart + 2`` vectors are stored. Real data only.
+
+    Parameters
+    ----------
+    A : feectools.linalg.basic.LinearOperator
+        Left-hand-side matrix A of the linear system.
+
+    pc : feectools.linalg.basic.LinearOperator
+        Preconditioner, approximating the inverse of A (optional); its ``dot`` may differ between calls.
+
+    x0 : feectools.linalg.basic.Vector
+        First guess of solution for iterative solver (optional).
+
+    tol : float
+        Absolute tolerance for L2-norm of residual r = A x - b. (Default: 1e-6)
+
+    maxiter : int
+        Maximum number of iterations (steps of the Arnoldi process, over all cycles). (Default: 1000)
+
+    verbose : bool
+        If True, the L2-norm of the residual r is printed at each iteration. (Default: False)
+
+    recycle : bool
+        If True, a copy of the output is stored in x0 to speed up consecutive calculations of slightly altered
+        linear systems. (Default: False)
+
+    restart : int
+        Maximum number of steps per cycle (dimension of the Krylov space before a restart). (Default: 30)
+
+    References
+    ----------
+    Y. Saad, A flexible inner-outer preconditioned GMRES algorithm, SIAM J. Sci. Comput. 14(2), 461-469 (1993),
+    `doi:10.1137/0914028 <https://doi.org/10.1137/0914028>`_.
+    """
+    def __init__(self, A, *, pc=None, x0=None, tol=1e-6, maxiter=1000, verbose=False, recycle=False, restart=30):
+
+        assert isinstance(restart, int) and restart >= 1, f"restart must be an int >= 1, got {restart}."
+        self._options = {"x0": x0, "pc": pc, "tol": tol, "maxiter": maxiter, "verbose": verbose, "recycle": recycle,
+                         "restart": restart}
+
+        super().__init__(A, **self._options)
+
+        if pc is None:
+            self._options['pc'] = IdentityOperator(self.domain)
+        else:
+            assert isinstance(pc, LinearOperator)
+
+        assert np.issubdtype(np.dtype(self.domain.dtype), np.floating), "FGMRES: real data only."
+        self._r = self.domain.zeros()
+        self._V = []
+        self._Z = []
+        self._info = None
+
+    def solve(self, b, out=None):
+        """
+        Solve A x = b with flexible GMRES.
+        Info can be accessed using get_info(), see :func:~`basic.InverseLinearOperator.get_info`.
+
+        Parameters
+        ----------
+        b : feectools.linalg.basic.Vector
+            Right-hand-side vector of linear system.
+
+        out : feectools.linalg.basic.Vector | NoneType
+            The output vector, or None (optional).
+
+        Returns
+        -------
+        x : feectools.linalg.basic.Vector
+            Numerical solution of the linear system.
+        """
+        A = self._A
+        options = self._options
+        pc = options["pc"]
+        tol = options["tol"]
+        maxiter = options["maxiter"]
+        verbose = options["verbose"]
+        m = options["restart"]
+
+        assert isinstance(b, Vector)
+        assert b.space is self._domain
+        if out is not None:
+            assert isinstance(out, Vector)
+            assert out.space is self._codomain
+
+        # Krylov basis and preconditioned vectors (allocated here, as the option may change)
+        if len(self._Z) != m:
+            self._V = [self.domain.zeros() for _ in range(m + 1)]
+            self._Z = [self.codomain.zeros() for _ in range(m)]
+
+        x = options["x0"].copy(out=out)
+        r = self._r
+        V = self._V
+        Z = self._Z
+
+        if verbose:
+            print("Flexible GMRES solver:")
+            print("+---------+---------------------+")
+            print("+ Iter. # | L2-norm of residual |")
+            print("+---------+---------------------+")
+            template = "| {:7d} | {:19.2e} |"
+
+        k = 0
+        res_norm = inf
+        while True:
+            # r = b - A x
+            A.dot(x, out=r)
+            r *= -1.0
+            r += b
+            beta = sqrt(_host(r.inner(r)).real)
+            res_norm = beta
+            if verbose:
+                print(template.format(k, res_norm))
+            if beta < tol or k >= maxiter:
+                break
+
+            # Arnoldi with modified Gram-Schmidt, Givens rotations on the Hessenberg matrix
+            r.copy(out=V[0])
+            V[0] *= 1.0 / beta
+            H = np.zeros((m + 1, m))
+            cs = np.zeros(m)
+            sn = np.zeros(m)
+            g = np.zeros(m + 1)
+            g[0] = beta
+            j_end = 0
+            for j in range(m):
+                k += 1
+                pc.dot(V[j], out=Z[j])
+                w = A.dot(Z[j], out=V[j + 1])
+                for i in range(j + 1):
+                    H[i, j] = _host(w.inner(V[i])).real
+                    w.mul_iadd(-H[i, j], V[i])
+                H[j + 1, j] = sqrt(_host(w.inner(w)).real)
+                if H[j + 1, j] > 0.0:
+                    w *= 1.0 / H[j + 1, j]
+                # apply the previous rotations to column j, then the new one
+                for i in range(j):
+                    hi, hi1 = H[i, j], H[i + 1, j]
+                    H[i, j] = cs[i] * hi + sn[i] * hi1
+                    H[i + 1, j] = -sn[i] * hi + cs[i] * hi1
+                denom = np.hypot(H[j, j], H[j + 1, j])
+                cs[j], sn[j] = (1.0, 0.0) if denom == 0.0 else (H[j, j] / denom, H[j + 1, j] / denom)
+                H[j, j] = cs[j] * H[j, j] + sn[j] * H[j + 1, j]
+                H[j + 1, j] = 0.0
+                g[j + 1] = -sn[j] * g[j]
+                g[j] = cs[j] * g[j]
+                j_end = j + 1
+                res_norm = abs(g[j + 1])
+                if verbose:
+                    print(template.format(k, res_norm))
+                if res_norm < tol or k >= maxiter or denom == 0.0:
+                    break
+
+            # x += Z y with H y = g (upper triangular)
+            y = np.zeros(j_end)
+            for i in range(j_end - 1, -1, -1):
+                y[i] = (g[i] - H[i, i + 1:j_end] @ y[i + 1:j_end]) / H[i, i] if H[i, i] != 0.0 else 0.0
+            for i in range(j_end):
+                x.mul_iadd(y[i], Z[i])
+
+        if verbose:
+            print("+---------+---------------------+")
+
+        self._info = {'niter': k, 'success': res_norm < tol, 'res_norm': res_norm}
+
+        if options["recycle"]:
+            x.copy(out=self._options["x0"])
+
+        return x
 
     def dot(self, b, out=None):
         return self.solve(b, out=out)
