@@ -16,6 +16,17 @@ from feectools.linalg.basic     import (Vector, LinearOperator,
 from feectools.linalg.block import BlockVector, BlockVectorSpace
 
 
+# Logging: the solvers log on this module logger ("feectools.linalg.solvers"); the application decides through
+# its handlers and logger levels what is printed and where (e.g. on MPI rank 0 only).
+# - DEBUG: the residual of every iteration (a table) and a summary of every solve (see `_log_result`);
+# - WARNING: a solve that did not reach the tolerance (unless the solver option `warn` is False).
+# `logger.isEnabledFor(logging.DEBUG)` tells whether a DEBUG record would be handled by this logger (its effective
+# level, i.e. its own level or that of the nearest parent with one set, is DEBUG or lower). Each solve checks it once,
+# before the iterations, and stores it in `log_iterations`: the table lines are only formatted if it is True. That
+# matters because the arguments of `logger.debug(...)` are evaluated before the call: the residual norm of an
+# iteration would otherwise be computed and, with device data, copied to the host in every iteration, also when
+# the record is then discarded. The logger level is the same on all MPI ranks; the residual norms are already
+# global, so logging adds no communication.
 logger = logging.getLogger(__name__)
 
 __all__ = (
@@ -261,7 +272,8 @@ class ConjugateGradient(InverseLinearOperator):
         x0 = options["x0"]
         tol = options["tol"]
         maxiter = options["maxiter"]
-        verbose = logger.isEnabledFor(logging.DEBUG)
+        # residual table only if DEBUG records are handled (checked once per solve, see the module logger)
+        log_iterations = logger.isEnabledFor(logging.DEBUG)
         recycle = options["recycle"]
         
         assert isinstance(b, Vector)
@@ -288,7 +300,7 @@ class ConjugateGradient(InverseLinearOperator):
 
         tol_sqr = tol**2
 
-        if verbose:
+        if log_iterations:
             logger.debug( "CG solver:" )
             logger.debug( "+---------+---------------------+")
             logger.debug( "+ Iter. # | L2-norm of residual |")
@@ -313,10 +325,10 @@ class ConjugateGradient(InverseLinearOperator):
             p  *= (am1/am)
             p  += r
             am  = am1
-            if verbose:
+            if log_iterations:
                 logger.debug(template.format(m, sqrt(_host(am))))
 
-        if verbose:
+        if log_iterations:
             logger.debug( "+---------+---------------------+")
 
         # Convergence information
@@ -425,7 +437,8 @@ class PConjugateGradient(InverseLinearOperator):
         pc = options["pc"]
         tol = options["tol"]
         maxiter = options["maxiter"]
-        verbose = logger.isEnabledFor(logging.DEBUG)
+        # residual table only if DEBUG records are handled (checked once per solve, see the module logger)
+        log_iterations = logger.isEnabledFor(logging.DEBUG)
         recycle = options["recycle"]
 
         assert isinstance(b, Vector)
@@ -457,7 +470,7 @@ class PConjugateGradient(InverseLinearOperator):
 
         tol_sqr  = tol**2
 
-        if verbose:
+        if log_iterations:
             logger.debug( "Pre-conditioned CG solver:" )
             logger.debug( "+---------+---------------------+")
             logger.debug( "+ Iter. # | L2-norm of residual |")
@@ -493,10 +506,10 @@ class PConjugateGradient(InverseLinearOperator):
 
             am  = am1
 
-            if verbose:
+            if log_iterations:
                 logger.debug( template.format(k, sqrt(_host(nrmr_sqr))))
 
-        if verbose:
+        if log_iterations:
             logger.debug( "+---------+---------------------+")
 
         # Convergence information
@@ -564,7 +577,8 @@ class PConjugateGradientSingleReduction(PConjugateGradient):
         pc = options["pc"]
         tol = options["tol"]
         maxiter = options["maxiter"]
-        verbose = logger.isEnabledFor(logging.DEBUG)
+        # residual table only if DEBUG records are handled (checked once per solve, see the module logger)
+        log_iterations = logger.isEnabledFor(logging.DEBUG)
 
         assert isinstance(b, Vector)
         assert b.space is self._domain
@@ -593,7 +607,7 @@ class PConjugateGradientSingleReduction(PConjugateGradient):
 
         tol_sqr = tol**2
 
-        if verbose:
+        if log_iterations:
             logger.debug( "Pre-conditioned CG solver (single reduction):" )
             logger.debug( "+---------+---------------------+")
             logger.debug( "+ Iter. # | L2-norm of residual |")
@@ -633,10 +647,10 @@ class PConjugateGradientSingleReduction(PConjugateGradient):
             nrmr_sqr = nrmr_sqr.real
             beta = gamma / gamma_old
 
-            if verbose:
+            if log_iterations:
                 logger.debug( template.format(k, sqrt(nrmr_sqr)))
 
-        if verbose:
+        if log_iterations:
             logger.debug( "+---------+---------------------+")
 
         # keep the exchanged arrays for the next solve
@@ -737,7 +751,8 @@ class BiConjugateGradient(InverseLinearOperator):
         x0 = options["x0"]
         tol = options["tol"]
         maxiter = options["maxiter"]
-        verbose = logger.isEnabledFor(logging.DEBUG)
+        # residual table only if DEBUG records are handled (checked once per solve, see the module logger)
+        log_iterations = logger.isEnabledFor(logging.DEBUG)
         recycle = options["recycle"]
 
         assert isinstance(b, Vector)
@@ -772,7 +787,7 @@ class BiConjugateGradient(InverseLinearOperator):
         res_sqr = r.inner(r).real
         tol_sqr = tol**2
 
-        if verbose:
+        if log_iterations:
             logger.debug( "BiCG solver:" )
             logger.debug( "+---------+---------------------+")
             logger.debug( "+ Iter. # | L2-norm of residual |")
@@ -827,10 +842,10 @@ class BiConjugateGradient(InverseLinearOperator):
             ps *= b.conj()
             ps += rs
 
-            if verbose:
+            if log_iterations:
                 logger.debug( template.format(m, sqrt(_host(res_sqr))) )
 
-        if verbose:
+        if log_iterations:
             logger.debug( "+---------+---------------------+")
 
         # Convergence information
@@ -936,7 +951,8 @@ class BiConjugateGradientStabilized(InverseLinearOperator):
         x0 = options["x0"]
         tol = options["tol"]
         maxiter = options["maxiter"]
-        verbose = logger.isEnabledFor(logging.DEBUG)
+        # residual table only if DEBUG records are handled (checked once per solve, see the module logger)
+        log_iterations = logger.isEnabledFor(logging.DEBUG)
         recycle = options["recycle"]
 
         assert isinstance(b, Vector)
@@ -970,7 +986,7 @@ class BiConjugateGradientStabilized(InverseLinearOperator):
         res_sqr = r.inner(r).real
         tol_sqr = tol ** 2
 
-        if verbose:
+        if log_iterations:
             logger.debug("BiCGSTAB solver:")
             logger.debug("+---------+---------------------+")
             logger.debug("+ Iter. # | L2-norm of residual |")
@@ -1030,10 +1046,10 @@ class BiConjugateGradientStabilized(InverseLinearOperator):
             p += r
             p.mul_iadd(-b * w, v)
 
-            if verbose:
+            if log_iterations:
                 logger.debug(template.format(m, sqrt(_host(res_sqr))))
 
-        if verbose:
+        if log_iterations:
             logger.debug("+---------+---------------------+")
 
         # Convergence information
@@ -1141,7 +1157,8 @@ class PBiConjugateGradientStabilized(InverseLinearOperator):
         x0 = options["x0"]
         tol = options["tol"]
         maxiter = options["maxiter"]
-        verbose = logger.isEnabledFor(logging.DEBUG)
+        # residual table only if DEBUG records are handled (checked once per solve, see the module logger)
+        log_iterations = logger.isEnabledFor(logging.DEBUG)
         recycle = options["recycle"]
 
         assert isinstance(b, Vector)
@@ -1206,7 +1223,7 @@ class PBiConjugateGradientStabilized(InverseLinearOperator):
         res_sqr = r.inner(r).real
         tol_sqr = tol**2
 
-        if verbose:
+        if log_iterations:
             logger.debug("Pre-conditioned BICGSTAB solver:")
             logger.debug("+---------+---------------------+")
             logger.debug("+ Iter. # | L2-norm of residual |")
@@ -1269,10 +1286,10 @@ class PBiConjugateGradientStabilized(InverseLinearOperator):
 
             niter += 1
 
-            if verbose:
+            if log_iterations:
                 logger.debug(template.format(niter, sqrt(_host(res_sqr))))
 
-        if verbose:
+        if log_iterations:
             logger.debug("+---------+---------------------+")
 
         # convergence information
@@ -1397,7 +1414,8 @@ class MinimumResidual(InverseLinearOperator):
         x0 = options["x0"]
         tol = options["tol"]
         maxiter = options["maxiter"]
-        verbose = logger.isEnabledFor(logging.DEBUG)
+        # residual table only if DEBUG records are handled (checked once per solve, see the module logger)
+        log_iterations = logger.isEnabledFor(logging.DEBUG)
         recycle = options["recycle"]
 
         assert isinstance(b, Vector)
@@ -1449,7 +1467,7 @@ class MinimumResidual(InverseLinearOperator):
         w_old *= 0.0
         res_old.copy(out=res_new)
 
-        if verbose:
+        if log_iterations:
             logger.debug( "MINRES solver:" )
             logger.debug( "+---------+---------------------+")
             logger.debug( "+ Iter. # | L2-norm of residual |")
@@ -1460,7 +1478,7 @@ class MinimumResidual(InverseLinearOperator):
         if beta < tol:
             istop = 1
             rnorm = beta
-            if verbose:
+            if log_iterations:
                 logger.debug( template.format(itn, rnorm ))
 
         while istop == 0 and itn < maxiter:
@@ -1547,7 +1565,7 @@ class MinimumResidual(InverseLinearOperator):
 
             Acond = gmax/gmin
 
-            if verbose:
+            if log_iterations:
                 logger.debug( template.format(itn, rnorm ))
 
             # See if any of the stopping criteria are satisfied.
@@ -1565,7 +1583,7 @@ class MinimumResidual(InverseLinearOperator):
             if istop != 0:
                 break
 
-        if verbose:
+        if log_iterations:
             logger.debug( "+---------+---------------------+")
 
         # Convergence information
@@ -1720,7 +1738,8 @@ class LSMR(InverseLinearOperator):
         btol = options["btol"]
         maxiter = options["maxiter"]
         conlim = options["conlim"]
-        verbose = logger.isEnabledFor(logging.DEBUG)
+        # residual table only if DEBUG records are handled (checked once per solve, see the module logger)
+        log_iterations = logger.isEnabledFor(logging.DEBUG)
         recycle = options["recycle"]
 
         assert isinstance(b, Vector)
@@ -1803,7 +1822,7 @@ class LSMR(InverseLinearOperator):
 
         # Reverse the order here from the original matlab code because
 
-        if verbose:
+        if log_iterations:
             logger.debug( "LSMR solver:" )
             logger.debug( "+---------+---------------------+")
             logger.debug( "+ Iter. # | L2-norm of residual |")
@@ -1934,14 +1953,14 @@ class LSMR(InverseLinearOperator):
             if test2 <= atol:istop = 2
             if test1 <= rtol:istop = 1
 
-            if verbose:
+            if log_iterations:
                 logger.debug( template.format(itn, normr ))
 
             if istop > 0:
                 break
 
 
-        if verbose:
+        if log_iterations:
             logger.debug( "+---------+---------------------+")
 
         # Convergence information
@@ -2047,7 +2066,8 @@ class GMRES(InverseLinearOperator):
         x0 = options["x0"]
         tol = options["tol"]
         maxiter = options["maxiter"]
-        verbose = logger.isEnabledFor(logging.DEBUG)
+        # residual table only if DEBUG records are handled (checked once per solve, see the module logger)
+        log_iterations = logger.isEnabledFor(logging.DEBUG)
         recycle = options["recycle"]
         
         assert isinstance(b, Vector)
@@ -2088,7 +2108,7 @@ class GMRES(InverseLinearOperator):
         else:
             r.copy(out=self._Q[0])
 
-        if verbose:
+        if log_iterations:
             logger.debug( "GMRES solver:" )
             logger.debug( "+---------+---------------------+")
             logger.debug( "+ Iter. # | L2-norm of residual |")
@@ -2112,10 +2132,10 @@ class GMRES(InverseLinearOperator):
             beta[k] *= cn[k]
 
             am = abs(beta[k+1])
-            if verbose:
+            if log_iterations:
                 logger.debug( template.format( k+2, am ) )
 
-        if verbose:
+        if log_iterations:
             logger.debug( "+---------+---------------------+")        
         # calculate result
         y = self.solve_triangular(self._H[:k, :k], beta[:k]) # system of upper triangular matrix
@@ -2294,7 +2314,8 @@ class FlexibleConjugateGradient(InverseLinearOperator):
         pc = options["pc"]
         tol = options["tol"]
         maxiter = options["maxiter"]
-        verbose = logger.isEnabledFor(logging.DEBUG)
+        # residual table only if DEBUG records are handled (checked once per solve, see the module logger)
+        log_iterations = logger.isEnabledFor(logging.DEBUG)
         m = options["truncation"]
 
         assert isinstance(b, Vector)
@@ -2314,7 +2335,7 @@ class FlexibleConjugateGradient(InverseLinearOperator):
 
         tol_sqr = tol**2
 
-        if verbose:
+        if log_iterations:
             logger.debug("Flexible CG solver:")
             logger.debug("+---------+---------------------+")
             logger.debug("+ Iter. # | L2-norm of residual |")
@@ -2330,7 +2351,7 @@ class FlexibleConjugateGradient(InverseLinearOperator):
             b.copy(out=r)
             r -= v
             nrmr_sqr = _host(r.inner(r)).real
-            if verbose:
+            if log_iterations:
                 logger.debug(template.format(k, sqrt(nrmr_sqr)) + ("" if nrmr_sqr_start is None else " (true residual)"))
             if nrmr_sqr < tol_sqr or nrmr_sqr == 0.0 or k >= maxiter:
                 break
@@ -2371,13 +2392,13 @@ class FlexibleConjugateGradient(InverseLinearOperator):
                 if len(stored) > m:
                     stored.pop(0)
 
-                if verbose:
+                if log_iterations:
                     logger.debug(template.format(k, sqrt(nrmr_sqr)))
 
                 if nrmr_sqr < tol_sqr:
                     break
 
-        if verbose:
+        if log_iterations:
             logger.debug("+---------+---------------------+")
 
         self._info = {'niter': k, 'success': nrmr_sqr < tol_sqr or nrmr_sqr == 0.0, 'res_norm': sqrt(nrmr_sqr),
@@ -2484,7 +2505,8 @@ class FGMRES(InverseLinearOperator):
         pc = options["pc"]
         tol = options["tol"]
         maxiter = options["maxiter"]
-        verbose = logger.isEnabledFor(logging.DEBUG)
+        # residual table only if DEBUG records are handled (checked once per solve, see the module logger)
+        log_iterations = logger.isEnabledFor(logging.DEBUG)
         m = options["restart"]
 
         assert isinstance(b, Vector)
@@ -2503,7 +2525,7 @@ class FGMRES(InverseLinearOperator):
         V = self._V
         Z = self._Z
 
-        if verbose:
+        if log_iterations:
             logger.debug("Flexible GMRES solver:")
             logger.debug("+---------+---------------------+")
             logger.debug("+ Iter. # | L2-norm of residual |")
@@ -2519,7 +2541,7 @@ class FGMRES(InverseLinearOperator):
             r += b
             beta = sqrt(_host(r.inner(r)).real)
             res_norm = beta
-            if verbose:
+            if log_iterations:
                 logger.debug(template.format(k, res_norm))
             if beta < tol or k >= maxiter:
                 break
@@ -2556,7 +2578,7 @@ class FGMRES(InverseLinearOperator):
                 g[j] = cs[j] * g[j]
                 j_end = j + 1
                 res_norm = abs(g[j + 1])
-                if verbose:
+                if log_iterations:
                     logger.debug(template.format(k, res_norm))
                 if res_norm < tol or k >= maxiter or denom == 0.0:
                     break
@@ -2568,7 +2590,7 @@ class FGMRES(InverseLinearOperator):
             for i in range(j_end):
                 x.mul_iadd(y[i], Z[i])
 
-        if verbose:
+        if log_iterations:
             logger.debug("+---------+---------------------+")
 
         self._info = {'niter': k, 'success': res_norm < tol, 'res_norm': res_norm}
@@ -2630,7 +2652,8 @@ class UzawaSolver(InverseLinearOperator):
 
         tol     = self._options["tol"]
         maxiter = self._options["maxiter"]
-        verbose = logger.isEnabledFor(logging.DEBUG)
+        # residual table only if DEBUG records are handled (checked once per solve, see the module logger)
+        log_iterations = logger.isEnabledFor(logging.DEBUG)
         recycle = self._options["recycle"]
 
         F    = b[0]
@@ -2650,7 +2673,7 @@ class UzawaSolver(InverseLinearOperator):
             p  = B1.codomain.zeros()
 
 
-        if verbose:
+        if log_iterations:
             logger.debug("Uzawa solver:")
             logger.debug("+---------+---------------------+")
             logger.debug("+ Iter. # | L2-norm of residual |")
@@ -2671,7 +2694,7 @@ class UzawaSolver(InverseLinearOperator):
             R = B1.dot(u) + B2.dot(ue) - g
             residual_norm = sqrt(_host(R.inner(R)).real)
 
-            if verbose:
+            if log_iterations:
                 logger.debug(template.format(iteration, residual_norm))
 
             if residual_norm < tol:
@@ -2682,7 +2705,7 @@ class UzawaSolver(InverseLinearOperator):
             alpha = _host(R.inner(R)).real / _host(R.inner(S_R)).real
             p    += alpha * R
 
-        if verbose:
+        if log_iterations:
             logger.debug("+---------+---------------------+")
 
         self._info = {
