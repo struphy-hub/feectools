@@ -1,4 +1,6 @@
 
+import logging
+
 import cunumpy as xp
 import pytest
 from feectools.linalg.solvers import inverse
@@ -108,12 +110,12 @@ def test_solver_tridiagonal(n, p, dtype, solver, verbose=False):
     #Create the solvers
     if solver in ['pcg', 'pcg_sr', 'pbicgstab', 'fcg', 'fgmres']:
         pc = A.diagonal(inverse=True)
-        solv = inverse(A, solver, pc=pc, tol=1e-13, verbose=verbose, recycle=True)
+        solv = inverse(A, solver, pc=pc, tol=1e-13, recycle=True)
     else:
-        solv = inverse(A, solver, tol=1e-13, verbose=verbose, recycle=True)
+        solv = inverse(A, solver, tol=1e-13, recycle=True)
     solvt = solv.transpose()
     solvh = solv.H
-    solv2 = inverse(A@A, solver, tol=1e-13, verbose=verbose, recycle=True) # Test solver of composition of operators
+    solv2 = inverse(A@A, solver, tol=1e-13, recycle=True) # Test solver of composition of operators
 
     # Manufacture right-hand-side vector from exact solution
     be  = A @ xe
@@ -369,12 +371,13 @@ def test_fcg_stops_on_nan_preconditioner():
     assert xp.all(xp.isfinite(x.toarray()))
 
 
-@pytest.mark.parametrize('solver', ['pcg', 'pcg_sr'])
+@pytest.mark.parametrize('solver', ['cg', 'pcg', 'pcg_sr'])
 def test_pcg_maxiter_one(solver):
     """maxiter = 1 (only the initial residual) is a valid option."""
     V, A, xe = define_data(20, 2, [1, 6.2, -1])
     b = A @ xe
-    solv = inverse(A, solver, pc=A.diagonal(inverse=True), tol=1e-10, maxiter=1)
+    kwargs = {} if solver == 'cg' else {'pc': A.diagonal(inverse=True)}
+    solv = inverse(A, solver, tol=1e-10, maxiter=1, **kwargs)
     solv.dot(b)
     assert solv.get_info()['niter'] == 1
 
@@ -395,6 +398,49 @@ def test_fcg_reports_true_residual():
     true = xp.linalg.norm((A @ x - b).toarray())
     assert abs(true - info['res_norm']) <= 1e-6 * info['res_norm']
     assert info['success'] == (true < tol), (info, true, tol)
+
+
+@pytest.mark.parametrize('solver', ['cg', 'pcg', 'pcg_sr', 'bicg', 'bicgstab', 'pbicgstab', 'minres', 'lsmr', 'gmres',
+                                    'fcg', 'fgmres'])
+def test_solver_logging(solver, caplog):
+    """Residuals and a summary at DEBUG on the logger feectools.linalg.solvers; a WARNING for a solve that does not
+    converge, unless warn=False; nothing at all above DEBUG for a converged solve."""
+    V, A, xe = define_data(20, 2, [1, 6.2, -1])  # symmetric positive definite
+    b = A @ xe
+    kwargs = {'pc': A.diagonal(inverse=True)} if solver in ['pcg', 'pcg_sr', 'pbicgstab', 'fcg', 'fgmres'] else {}
+    name = 'feectools.linalg.solvers'
+
+    # converged solve: table and summary at DEBUG, no warning
+    with caplog.at_level(logging.DEBUG, logger=name):
+        solv = inverse(A, solver, tol=1e-10, maxiter=200, **kwargs)
+        solv.dot(b)
+    assert solv.get_info()['success']
+    records = [r for r in caplog.records if r.name == name]
+    assert any('L2-norm of residual' in r.getMessage() for r in records)
+    assert any('success = True' in r.getMessage() for r in records)
+    assert all(r.levelno == logging.DEBUG for r in records)
+
+    # non-converged solve: WARNING (also at the default level WARNING), none with warn=False
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=name):
+        solv = inverse(A, solver, tol=1e-30, maxiter=2, **kwargs)
+        solv.dot(b)
+    assert not solv.get_info()['success']
+    assert [r.levelno for r in caplog.records if r.name == name] == [logging.WARNING]
+    assert 'did not converge' in caplog.records[0].getMessage()
+
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger=name):
+        solv = inverse(A, solver, tol=1e-30, maxiter=2, warn=False, **kwargs)
+        solv.dot(b)
+    assert all(r.levelno == logging.DEBUG for r in caplog.records if r.name == name)
+
+
+def test_solver_verbose_removed():
+    """The option verbose was replaced by logging."""
+    V, A, _ = define_data_hermitian(10, 2)
+    with pytest.raises(TypeError):
+        inverse(A, 'cg', verbose=True)
 
 
 #===============================================================================

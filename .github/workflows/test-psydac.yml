@@ -44,7 +44,7 @@ jobs:
       - name: Initialize test directory
         run: |
           mkdir pytest
-          cp mpi_tester.py pytest
+          cp scripts/mpi_tester.py pytest
 
       - name: Run coverage tests on macOS
         if: matrix.os == 'macos-14'
