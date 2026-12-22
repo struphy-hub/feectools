@@ -136,19 +136,15 @@ def make_space(comm, npts, pads, periods, mpi_dims_mask=None):
     return StencilVectorSpace(cart)
 
 
-def make_factor(W, grp, mpads, seed, full_rows=False, rows=None):
+def make_factor(W, grp, mpads, seed, rows=None):
     """
-    Process-local factor on the axes grp of W (rows owned by this process, all rows if
-    full_rows, or the given (starts, ends)), with band mpads and random entries; also
-    returns the global dense matrix.
+    Factor on the axes grp of W (all rows, or the given (starts, ends)), with band mpads and
+    random entries; also returns the global dense matrix.
     """
     npts    = [W.npts[a] for a in grp]
     periods = [W.periods[a] for a in grp]
     spads   = list(mpads)  # factor space pads may be smaller than the ones of W
-    starts  = [W.starts[a] for a in grp]
-    ends    = [W.ends[a] for a in grp]
-    if full_rows:
-        starts, ends = [0] * len(grp), [n - 1 for n in npts]
+    starts, ends = [0] * len(grp), [n - 1 for n in npts]
     if rows is not None:
         starts, ends = rows
 
@@ -206,14 +202,14 @@ def assert_local_equal(W, y, expected):
     assert np.allclose(y_loc, expected.reshape(tuple(W.npts))[local_slices(W)], rtol=1e-12, atol=1e-12)
 
 
-def make_kron(W, factor_ndims, mpads, seed, full_rows=False):
+def make_kron(W, factor_ndims, mpads, seed):
     axes, d = [], 0
     for n in factor_ndims:
         axes.append(tuple(range(d, d + n)))
         d += n
     mats, dense = [], []
     for k, grp in enumerate(axes):
-        M, Md = make_factor(W, grp, [mpads[a] for a in grp], seed + k, full_rows=full_rows)
+        M, Md = make_factor(W, grp, [mpads[a] for a in grp], seed + k)
         mats.append(M)
         dense.append(Md)
     from functools import reduce as _reduce
@@ -224,10 +220,12 @@ NPTS    = [6, 7, 8]
 PADS    = [2, 2, 3]
 PERIODS = [True, False, True]
 GROUPS  = [(1, 1, 1), (2, 1), (1, 2), (3,)]
+# default decomposition, and only the non-periodic axis 1 distributed
+MASKS   = [None, [False, True, False]]
 
 
-def check_grouped_kron(comm, factor_ndims):
-    W = make_space(comm, NPTS, PADS, PERIODS)
+def check_grouped_kron(comm, factor_ndims, mpi_dims_mask=None):
+    W = make_space(comm, NPTS, PADS, PERIODS, mpi_dims_mask=mpi_dims_mask)
     M, Md, _, _ = make_kron(W, factor_ndims, [1, 2, 2], seed=10)
     w, wglob = random_vector(W, seed=1)
 
@@ -252,14 +250,22 @@ def check_grouped_kron(comm, factor_ndims):
     assert_local_equal(W, (M * 3.).dot(w), 3. * Md @ wglob)
     assert_local_equal(W, (-M).dot(w), -Md @ wglob)
 
-    # tostencil, transpose (process-local factors are only complete in serial)
-    if comm is None:
-        assert np.allclose(M.tostencil().toarray(), Md)
-        assert np.allclose(M.T.toarray(), Md.T)
+    # tostencil (local rows), transpose (exact also when distributed: the factors own all rows)
+    S = M.tostencil()
+    assert np.allclose(S.tosparse().tocsr()[rows].toarray(), Md[rows])
+    assert_local_equal(W, S.dot(w), Md @ wglob)
+    assert np.allclose(M.T.toarray(), Md.T)
+    assert_local_equal(W, M.T.dot(w), Md.T @ wglob)
+    assert_local_equal(W, M.tostencil().T.dot(w), Md.T @ wglob)
+
+    # out argument
+    out = StencilVector(W)
+    assert M.dot(w, out=out) is out
+    assert_local_equal(W, out, Md @ wglob)
 
 
-def check_matmul(comm, factor_ndims):
-    W = make_space(comm, NPTS, PADS, PERIODS)
+def check_matmul(comm, factor_ndims, mpi_dims_mask=None):
+    W = make_space(comm, NPTS, PADS, PERIODS, mpi_dims_mask=mpi_dims_mask)
     A, Ad, _, _ = make_kron(W, factor_ndims, [1, 2, 2], seed=20)
     B, Bd, _, _ = make_kron(W, factor_ndims, [2, 1, 3], seed=30)
     w, wglob = random_vector(W, seed=2)
@@ -304,11 +310,10 @@ def check_matmul(comm, factor_ndims):
     with pytest.raises(ValueError):
         KroneckerStencilMatrix(W, W, *C.mats)
 
-    # transpose (process-local factors are only complete in serial)
-    if comm is None:
-        assert type(C.T) is ComposedKroneckerStencilMatrix
-        assert np.allclose(C.T.toarray(), (Ad @ Bd).T)
-        assert_local_equal(W, C.T.dot(w), (Ad @ Bd).T @ wglob)
+    # transpose
+    assert type(C.T) is ComposedKroneckerStencilMatrix
+    assert np.allclose(C.T.toarray(), (Ad @ Bd).T)
+    assert_local_equal(W, C.T.dot(w), (Ad @ Bd).T @ wglob)
 
     # other operands fall back to LinearOperator.__matmul__
     E, Ed, _, _ = make_kron(W, (1, 1, 1) if factor_ndims != (1, 1, 1) else (2, 1), [1, 1, 1], seed=40)
@@ -330,13 +335,12 @@ def check_solver(comm, factor_ndims, mpi_dims_mask=None):
     assert_local_equal(W, kronecker_solve(solvers, b, factor_ndims=factor_ndims), np.linalg.solve(Md, bglob))
     assert_local_equal(W, S.T.solve(b), np.linalg.solve(Md.T, bglob))
 
-    # solver for a product of Kronecker matrices (the factors hold all rows only in serial)
+    # solver for a product of Kronecker matrices (built from the exact factors of the product)
     C = M @ M
     assert type(C) is ComposedKroneckerStencilMatrix
-    if comm is None:
-        S2 = KroneckerLinearSolver(W, W, [SparseSolver(Ck.tosparse().tocsr()) for Ck in C.mats],
-                                   factor_ndims=factor_ndims)
-        assert_local_equal(W, S2.solve(b), np.linalg.solve(Md @ Md, bglob))
+    S2 = KroneckerLinearSolver(W, W, [SparseSolver(Ck.tosparse().tocsr()) for Ck in C.mats],
+                               factor_ndims=factor_ndims)
+    assert_local_equal(W, S2.solve(b), np.linalg.solve(Md @ Md, bglob))
 
 
 #===============================================================================
@@ -365,14 +369,16 @@ def test_kron_constructor_checks():
         KroneckerLinearSolver(W, W, [SparseSolver(csr_matrix(np.eye(2)))] * 2, factor_ndims=(1, 1))
 
 @pytest.mark.mpi
+@pytest.mark.parametrize('mpi_dims_mask', MASKS)
 @pytest.mark.parametrize('factor_ndims', GROUPS)
-def test_grouped_kron_par(factor_ndims):
-    check_grouped_kron(MPI.COMM_WORLD, factor_ndims)
+def test_grouped_kron_par(factor_ndims, mpi_dims_mask):
+    check_grouped_kron(MPI.COMM_WORLD, factor_ndims, mpi_dims_mask=mpi_dims_mask)
 
 @pytest.mark.mpi
+@pytest.mark.parametrize('mpi_dims_mask', MASKS)
 @pytest.mark.parametrize('factor_ndims', GROUPS)
-def test_kron_matmul_par(factor_ndims):
-    check_matmul(MPI.COMM_WORLD, factor_ndims)
+def test_kron_matmul_par(factor_ndims, mpi_dims_mask):
+    check_matmul(MPI.COMM_WORLD, factor_ndims, mpi_dims_mask=mpi_dims_mask)
 
 @pytest.mark.mpi
 @pytest.mark.parametrize('factor_ndims', [(1, 1, 1), (2, 1)])
@@ -543,33 +549,27 @@ def test_kron_sum_solver_terms_par(sigma):
 #===============================================================================
 # Row layout of the factors, duplicate entries of periodic factors
 #===============================================================================
-def check_full_row_factors(comm, factor_ndims):
-    """Factors owning all rows (not only the ones of W on this process)."""
-    W = make_space(comm, NPTS, PADS, PERIODS)
-    M, Md, _, _ = make_kron(W, factor_ndims, [1, 2, 2], seed=60, full_rows=True)
-    w, wglob = random_vector(W, seed=6)
-    assert_local_equal(W, M.dot(w), Md @ wglob)
-    rows = local_rows(W)
-    assert np.allclose(M.tostencil().tosparse().tocsr()[rows].toarray(), Md[rows])
-
-
-@pytest.mark.parametrize('factor_ndims', [(1, 1, 1), (2, 1)])
-def test_kron_full_row_factors_ser(factor_ndims):
-    check_full_row_factors(None, factor_ndims)
-
-@pytest.mark.mpi
-@pytest.mark.parametrize('factor_ndims', [(1, 1, 1), (2, 1)])
-def test_kron_full_row_factors_par(factor_ndims):
-    check_full_row_factors(MPI.COMM_WORLD, factor_ndims)
-
-
-def test_kron_factor_rows_must_contain_local_rows():
-    W = make_space(None, NPTS, PADS, PERIODS)
+def check_factors_must_own_all_rows(comm):
+    """Factors owning only some rows or columns are rejected."""
+    W = make_space(comm, NPTS, PADS, PERIODS, mpi_dims_mask=[False, True, False])
     good = [make_factor(W, (a,), [1], seed=a)[0] for a in range(3)]
-    # factor on axis 0 owning only the rows 1, ..., n-1 (row 0 of W is missing)
+    # factor on axis 0 owning only the rows 1, ..., n-1
     bad = make_factor(W, (0,), [1], seed=0, rows=([1], [NPTS[0] - 1]))[0]
     with pytest.raises(ValueError):
         KroneckerStencilMatrix(W, W, bad, *good[1:])
+    # factor on axis 1 owning only the rows of W on this process (the former layout)
+    if W.starts[1] != 0 or W.ends[1] != NPTS[1] - 1:
+        local = make_factor(W, (1,), [1], seed=1, rows=([W.starts[1]], [W.ends[1]]))[0]
+        with pytest.raises(ValueError):
+            KroneckerStencilMatrix(W, W, good[0], local, good[2])
+
+
+def test_kron_factors_must_own_all_rows_ser():
+    check_factors_must_own_all_rows(None)
+
+@pytest.mark.mpi
+def test_kron_factors_must_own_all_rows_par():
+    check_factors_must_own_all_rows(MPI.COMM_WORLD)
 
 
 def check_matmul_periodic_duplicates(comm):
