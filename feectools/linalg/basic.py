@@ -1268,8 +1268,9 @@ class InverseLinearOperator(LinearOperator):
     maxiter: int
         Maximum number of iterations.
         
-    verbose : bool
-        If True, L2-norm of residual r is printed at each iteration.
+    warn : bool
+        If True, a solve that does not reach the tolerance logs a WARNING on the logger
+        ``feectools.linalg.solvers`` (iterations and summaries are logged there at DEBUG level).
     """
 
     def __init__(self, A, **kwargs):
@@ -1337,8 +1338,8 @@ class InverseLinearOperator(LinearOperator):
             elif key == 'maxiter':
                 assert isinstance(value, int), "maxiter must be an int"
                 assert value > 0, "maxiter must be positive"
-            elif key == 'verbose':
-                assert isinstance(value, bool), "verbose must be a bool"
+            elif key == 'warn':
+                assert isinstance(value, bool), "warn must be a bool"
 
     def get_info(self):
         """ Returns the previous convergence information. """
