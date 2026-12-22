@@ -490,6 +490,11 @@ def _apply_factor(A: StencilMatrix, grp: tuple[int, ...], t, nrows, row_off, x_o
     q      = A.pads
     coeffs = A._data[(*(slice(row_off[a], row_off[a] + nrows[a]) for a in grp), Ellipsis)]
 
+    for a, p in zip(grp, q):
+        if x_off[a] + p + nrows[a] > t.shape[a]:
+            raise ValueError(f'Along axis {a} the codomain has {nrows[a]} local rows, more than the domain data '
+                             f'(with ghost regions) supports; dot of such a Kronecker matrix is not supported.')
+
     shape  = list(t.shape)
     bshape = [1] * t.ndim
     for a in grp:
