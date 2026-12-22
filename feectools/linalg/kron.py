@@ -35,12 +35,18 @@ class KroneckerStencilMatrix(LinearOperator):
 
         M = KroneckerStencilMatrix(V, W, A_xy, A_z)    # M.axes == ((0, 1), (2,))
 
-    The factors are process-local: they live on their own spaces, without a
-    communicator, and along its axes the factor $A_k$ owns (at least) the rows
-    (``starts``/``ends``) of the codomain ``W`` on this process, e.g. exactly
-    these rows or all rows. The pads of the
-    factors must not exceed the pads of the domain ``V``, whose ghost regions
-    are read by ``dot``.
+    The factors are global and replicated on every process: they live on their
+    own spaces, without a communicator, and own **all** rows and columns along
+    their axes (``starts == 0`` and ``ends == npts - 1`` of their domain and
+    codomain). The factors are small (one band per axis or group of axes), and
+    with all rows ``transpose`` and products ``A @ B`` are exact on every domain
+    decomposition. The pads of the factors must not exceed the pads of the
+    domain ``V``, whose ghost regions are read by ``dot``.
+
+    ``dot`` applies the factors one after the other along their axes (sum
+    factorization), so a product costs
+    $\sum_k \prod_{a \in k} (2 p_a + 1)$ vectorized operations on the local
+    data instead of $\prod_a (2 p_a + 1)$ operations per entry.
 
     The product ``A @ B`` of two Kronecker matrices with the same axis groups
     is a :class:`ComposedKroneckerStencilMatrix`.
@@ -56,8 +62,9 @@ class KroneckerStencilMatrix(LinearOperator):
     *args : StencilMatrix
         Factors of the Kronecker product, ordered by axis. For each factor
         ``A_k``, ``A_k.domain.npts`` and ``A_k.codomain.npts`` must equal the
-        ``npts`` of ``V`` and ``W`` along the axes of that factor. The pads
-        of ``A_k`` must not exceed the pads of ``V``.
+        ``npts`` of ``V`` and ``W`` along the axes of that factor, and
+        ``A_k`` must own all of its rows and columns. The pads of ``A_k``
+        must not exceed the pads of ``V``.
     """
 
     def __init__(self, V: StencilVectorSpace, W: StencilVectorSpace, *args: StencilMatrix):
@@ -86,13 +93,13 @@ class KroneckerStencilMatrix(LinearOperator):
         assert d == V.ndim, \
             f'The factors cover {d} axes, but the domain has {V.ndim}.'
 
-        # dot reads the rows of W on this process from the factors
+        # the factors own all rows and columns (needed for exact transposes and products when distributed)
         for A, grp in zip(args, axes):
-            for k, a in enumerate(grp):
-                if not A.codomain.starts[k] <= W.starts[a] <= W.ends[a] <= A.codomain.ends[k]:
-                    raise ValueError(f'The factor on axes {grp} owns the rows {A.codomain.starts[k]}..'
-                                     f'{A.codomain.ends[k]} along axis {a}, which do not contain the rows '
-                                     f'{W.starts[a]}..{W.ends[a]} of the codomain on this process.')
+            for S, what in ((A.codomain, 'rows'), (A.domain, 'columns')):
+                for k, a in enumerate(grp):
+                    if S.starts[k] != 0 or S.ends[k] != S.npts[k] - 1:
+                        raise ValueError(f'The factor on axes {grp} owns the {what} {S.starts[k]}..{S.ends[k]} '
+                                         f'along axis {a}, but it must own all {what} 0..{S.npts[k] - 1}.')
 
         # dot reads the ghost regions of x, so the band must fit into them
         for A, grp in zip(args, axes):
@@ -179,36 +186,18 @@ class KroneckerStencilMatrix(LinearOperator):
         if not x.ghost_regions_in_sync:
             x.update_ghost_regions()
 
-        starts = self._codomain.starts
-        ends   = self._codomain.ends
-        pads   = self._codomain.pads
-        shifts = self._codomain.shifts
-
-        mats   = self.mats
-        axes   = self.axes
-        nrows  = tuple(e-s+1 for s,e in zip(starts, ends))
-
-        # per axis: band of the factor, row offset in its data array and ghost offset of x
-        mpads   = tuple(p for A in mats for p in A.pads)
+        V, W    = self._domain, self._codomain
+        nrows   = tuple(int(e - s + 1) for s, e in zip(W.starts, W.ends))
         row_off = self._row_offsets()
-        x_off   = tuple(p*m for p,m in zip(self._domain.pads, self._domain.shifts))
-        pnrows  = tuple(2*p+1 for p in mpads)
+        x_off   = tuple(int(p * m) for p, m in zip(V.pads, V.shifts))
 
-        for ii in xp.ndindex(*nrows):
-            v = 0.
-            xx = tuple(i+p*s for i,p,s in zip(ii, pads, shifts))
-            rr = tuple(i+o for i,o in zip(ii, row_off))
+        # apply the factors one after the other along their axes: after each step the axes of
+        # that factor hold the local rows of W, the remaining axes still have the ghost regions of x
+        t = x._data
+        for A, grp in zip(self._mats, self._axes):
+            t = _apply_factor(A, grp, t, nrows, row_off, x_off)
 
-            for jj in xp.ndindex(*pnrows):
-                i_mats = [mat._data[(*(rr[a] for a in grp), *(jj[a] for a in grp))]
-                          for mat,grp in zip(mats, axes)]
-                ii_jj = tuple(i+j-p+o for i,j,p,o in zip(ii, jj, mpads, x_off))
-                # ``array_api_compat.cupy`` does not accept a Python list in
-                # ``prod``; multiplying the scalar factors also avoids a
-                # temporary device array in this innermost loop.
-                v += x._data[ii_jj] * reduce(lambda a, b: a * b, i_mats, 1)
-
-            out._data[xx] = v
+        out._data[tuple(slice(p * m, p * m + n) for p, m, n in zip(W.pads, W.shifts, nrows))] = t
 
         # IMPORTANT: flag that ghost regions are not up-to-date
         out.ghost_regions_in_sync = False
@@ -289,79 +278,35 @@ class KroneckerStencilMatrix(LinearOperator):
     def tostencil(self) -> StencilMatrix:
         """Convert to a StencilMatrix on the domain and codomain."""
 
-        mats  = self.mats
-        ssc   = self.codomain.starts
-        eec   = self.codomain.ends
-        ssd   = self.domain.starts
-        eed   = self.domain.ends
-        pads  = [p for A in self.mats for p in A.pads]
-        xpads = self.domain.pads
+        W     = self.codomain
+        nd    = self.ndim
+        nrows = tuple(int(e - s + 1) for s, e in zip(W.starts, W.ends))
+        pads  = tuple(p for A in self.mats for p in A.pads)
 
-        # Number of rows in matrix (along each dimension)
-        nrows       = [ed-s+1 for s,ed in zip(ssd, eed)]
-        nrows_extra = [0 if ec<=ed else ec-ed for ec,ed in zip(eec,eed)]
+        M       = StencilMatrix(self.domain, W, pads=pads)
+        row_off = self._row_offsets()
 
-        # create the stencil matrix
-        M  = StencilMatrix(self.domain, self.codomain, pads=tuple(pads))
+        # entry (row i, diagonal k) of M is the product of the entries (i_a, k_a) of the factors:
+        # outer product of the bands of the factors on the local rows, by broadcasting
+        vals = None
+        for A, grp in zip(self.mats, self.axes):
+            F = A._data[(*(slice(row_off[a], row_off[a] + nrows[a]) for a in grp), Ellipsis)]
+            shape = [1] * (2 * nd)
+            for k, a in enumerate(grp):
+                shape[a]      = nrows[a]
+                shape[nd + a] = F.shape[len(grp) + k]
+            F = xp.reshape(F, tuple(shape))
+            vals = F if vals is None else vals * F
 
-        # row offset of each axis in the data array of its factor
-        row_off = list(self._row_offsets())
-
-        mats = [mat._data for mat in mats]
-
-        self._tostencil(M._data, mats, self.axes, nrows, nrows_extra, pads, xpads, row_off)
+        M._data[tuple(slice(p * m, p * m + n) for p, m, n in zip(W.pads, W.shifts, nrows))] = vals
         return M
 
-    @staticmethod
-    def _tostencil(M, mats, axes, nrows, nrows_extra, pads, xpads, row_off):
-
-        ndiags = [2*p + 1 for p in pads]
-        diff   = [xp-p for xp,p in zip(xpads, pads)]
-        ndim   = len(nrows)
-
-        for xx in xp.ndindex( *nrows ):
-
-            ii = tuple(xp + x for xp, x in zip(xpads, xx) )
-            rr = tuple(o + x for o, x in zip(row_off, xx) )
-
-            for kk in xp.ndindex( *ndiags ):
-
-                values        = [mat[(*(rr[a] for a in grp), *(kk[a] for a in grp))]
-                                 for mat,grp in zip(mats, axes)]
-                M[(*ii, *kk)] = reduce(lambda a, b: a * b, values, 1)
-
-        # handle partly-multiplied rows
-        new_nrows = nrows.copy()
-        for d,er in enumerate(nrows_extra):
-
-            rows = new_nrows.copy()
-            del rows[d]
-
-            for n in range(er):
-                for xx in xp.ndindex(*rows):
-                    xx = list(xx)
-                    xx.insert(d, nrows[d]+n)
-
-                    ii     = tuple(x+xp for x,xp in zip(xx, xpads))
-                    rr     = tuple(x+o for x,o in zip(xx, row_off))
-                    ee     = [max(x-l+1,0) for x,l in zip(xx, nrows)]
-                    jj     = tuple( slice(x+d, x+d+2*p+1-e) for x,p,d,e in zip(xx, pads, diff, ee) )
-                    ndiags = [2*p + 1-e for p,e in zip(pads,ee)]
-                    kk     = [slice(None,diag) for diag in ndiags]
-                    ii_kk  = tuple( list(ii) + kk )
-
-                    for kk in xp.ndindex( *ndiags ):
-                        values        = [mat[(*(rr[a] for a in grp), *(kk[a] for a in grp))]
-                                         for mat,grp in zip(mats, axes)]
-                        M[(*ii, *kk)] = reduce(lambda a, b: a * b, values, 1)
-            new_nrows[d] += er
-
     def tosparse(self):
-        """Convert the local rows to a scipy sparse matrix (Kronecker product of the factors' ``tosparse``)."""
+        """Convert to a global scipy sparse matrix (all rows, Kronecker product of the factors' ``tosparse``)."""
         return reduce(kron, (m.tosparse() for m in self.mats))
 
     def toarray(self):
-        """Convert the local rows to a dense array."""
+        """Convert to a global dense array (all rows)."""
         return self.tosparse().toarray()
 
     def transpose(self, conjugate: bool = False) -> KroneckerStencilMatrix:
@@ -383,14 +328,14 @@ class ComposedKroneckerStencilMatrix(ComposedLinearOperator):
     $M = C_1 \otimes \dots \otimes C_m$ with $C_k = F_{1,k} F_{2,k} \cdots F_{n,k}$,
     and ``mats`` holds its exact factors $C_k$, computed at construction. Their
     band is wider than the ghost regions of the domain, so they live on
-    process-local spaces with larger pads. They are used by ``tosparse`` and can
+    (global, communicator-free) spaces with larger pads. They are used by ``tosparse`` and can
     be used to build a :class:`KroneckerLinearSolver` for $M$. ``mats`` is a
     snapshot: changing an operand in place afterwards changes ``dot`` but not
     ``mats``.
 
-    Constructing the product is collective if the operands are distributed:
-    each process needs all rows of the factors of the right operand that its
-    rows of the left factor couple to, so they are gathered.
+    Constructing the product is not collective: the factors of the operands
+    own all rows (see :class:`KroneckerStencilMatrix`), so every process
+    multiplies them locally.
 
     Parameters
     ----------
@@ -420,7 +365,7 @@ class ComposedKroneckerStencilMatrix(ComposedLinearOperator):
         # exact factors of the product, multiplied from the right
         mats = list(args[-1].mats)
         for a in reversed(args[:-1]):
-            mats = [_multiply_factors(A_k, C_k, a.domain) for A_k, C_k in zip(a.mats, mats)]
+            mats = [_multiply_factors(A_k, C_k) for A_k, C_k in zip(a.mats, mats)]
 
         self._mats = tuple(mats)
         self._axes = axes
@@ -439,7 +384,7 @@ class ComposedKroneckerStencilMatrix(ComposedLinearOperator):
     #--------------------------------------
     @property
     def mats(self) -> tuple[StencilMatrix, ...]:
-        """Exact factors $C_k$ of the product, ordered by axis (process-local, wide band)."""
+        """Exact factors $C_k$ of the product, ordered by axis (global, wide band)."""
         return self._mats
 
     @property
@@ -501,22 +446,80 @@ class ComposedKroneckerStencilMatrix(ComposedLinearOperator):
     # Conversion
     #--------------------------------------
     def tosparse(self):
-        """Convert the local rows to a scipy sparse matrix (Kronecker product of the factors of the product)."""
+        """Convert to a global scipy sparse matrix (all rows, Kronecker product of the factors of the product)."""
         return reduce(kron, (m.tosparse() for m in self.mats))
 
     def toarray(self):
-        """Convert the local rows to a dense array."""
+        """Convert to a global dense array (all rows)."""
         return self.tosparse().toarray()
 
 #==============================================================================
+def _apply_factor(A: StencilMatrix, grp: tuple[int, ...], t, nrows, row_off, x_off):
+    """
+    Apply the factor ``A`` along the axes ``grp`` of the array ``t`` (one step of KroneckerStencilMatrix.dot).
+
+    Along the axes ``grp``, ``t`` holds the data of the domain with its ghost regions (``x_off`` is the
+    index of the first local entry); the result holds the ``nrows`` local rows of the codomain there.
+    The other axes are passed through unchanged.
+
+    Parameters
+    ----------
+    A : StencilMatrix
+        Factor on the axes ``grp``.
+
+    grp : tuple[int, ...]
+        Axes of the factor.
+
+    t : array
+        Input data (the domain data along ``grp``).
+
+    nrows : tuple[int, ...]
+        Number of local rows of the codomain, per axis.
+
+    row_off : tuple[int, ...]
+        Per axis: index in the data array of its factor of the first local row of the codomain.
+
+    x_off : tuple[int, ...]
+        Per axis: index of the first local entry in the domain data (``pads * shifts``).
+
+    Returns
+    -------
+    array
+        The result, with ``nrows`` entries along the axes ``grp``.
+    """
+    q      = A.pads
+    coeffs = A._data[(*(slice(row_off[a], row_off[a] + nrows[a]) for a in grp), Ellipsis)]
+
+    for a, p in zip(grp, q):
+        if x_off[a] + p + nrows[a] > t.shape[a]:
+            raise ValueError(f'Along axis {a} the codomain has {nrows[a]} local rows, more than the domain data '
+                             f'(with ghost regions) supports; dot of such a Kronecker matrix is not supported.')
+
+    shape  = list(t.shape)
+    bshape = [1] * t.ndim
+    for a in grp:
+        shape[a]  = nrows[a]
+        bshape[a] = nrows[a]
+    y = xp.zeros(tuple(shape), dtype=xp.result_type(t.dtype, coeffs.dtype))
+
+    # one vectorized update per diagonal of the factor
+    src = [slice(None)] * t.ndim
+    for kk in np.ndindex(*(2 * p + 1 for p in q)):
+        for a, k, p in zip(grp, kk, q):
+            lo     = x_off[a] + k - p
+            src[a] = slice(lo, lo + nrows[a])
+        y += xp.reshape(coeffs[(Ellipsis, *kk)], tuple(bshape)) * t[tuple(src)]
+    return y
+
+
 def _is_kronecker_with_axes(B, axes) -> bool:
     """Whether B is a (composed) Kronecker stencil matrix with the given axis groups."""
     return isinstance(B, (KroneckerStencilMatrix, ComposedKroneckerStencilMatrix)) and B.axes == axes
 
 
-def _multiply_factors(A: StencilMatrix, B: StencilMatrix, U: StencilVectorSpace) -> StencilMatrix:
+def _multiply_factors(A: StencilMatrix, B: StencilMatrix) -> StencilMatrix:
     """
-    Compute the process-local factor ``C = A @ B`` of a Kronecker product.
+    Compute the factor ``C = A @ B`` of a Kronecker product.
 
     The product is computed in scipy sparse format. Its band is wider than
     the ones of ``A`` and ``B``, so ``C`` is stored on new spaces with
@@ -525,17 +528,12 @@ def _multiply_factors(A: StencilMatrix, B: StencilMatrix, U: StencilVectorSpace)
     Parameters
     ----------
     A, B : StencilMatrix
-        Process-local factors acting on the same axes.
-
-    U : StencilVectorSpace
-        Codomain of the Kronecker matrix of ``B``. If it is distributed,
-        the rows of ``B`` owned by other processes are gathered over its
-        communicator.
+        Factors acting on the same axes (owning all rows and columns).
 
     Returns
     -------
     StencilMatrix
-        The product, with rows ``A.codomain.starts`` to ``A.codomain.ends``.
+        The product, owning all rows and columns.
     """
     for S in (A.domain, A.codomain, B.domain, B.codomain):
         if any(m != 1 for m in S.shifts):
@@ -543,21 +541,12 @@ def _multiply_factors(A: StencilMatrix, B: StencilMatrix, U: StencilVectorSpace)
     assert tuple(A.domain.npts) == tuple(B.codomain.npts)
     assert tuple(A.codomain.periods) == tuple(B.domain.periods)
 
-    # all rows of B that rows of A on this process can couple to; first sum duplicate entries
-    # (periodic factors with 2p + 1 > n have two diagonals in the same column), so that only rows
-    # replicated on several processes are removed below
+    # sum duplicate entries (periodic factors with 2p + 1 > n have two diagonals in the same column)
     B_sp = B.tosparse().tocoo()
     B_sp.sum_duplicates()
-    if U.parallel:
-        parts = U.cart.comm.allgather((B_sp.row, B_sp.col, B_sp.data))
-        rows  = np.concatenate([p[0] for p in parts]).astype(np.int64)
-        cols  = np.concatenate([p[1] for p in parts]).astype(np.int64)
-        data  = np.concatenate([p[2] for p in parts])
-        # processes with the same rows along these axes send them twice; keep one copy
-        _, idx = np.unique(rows * B_sp.shape[1] + cols, return_index=True)
-        B_sp = coo_matrix((data[idx], (rows[idx], cols[idx])), shape=B_sp.shape)
 
     C_sp = (A.tosparse().tocsr() @ B_sp.tocsr()).tocoo()
+    C_sp.sum_duplicates()
 
     # band of C: diagonal offset of each entry along each axis
     cod, dom = A.codomain, B.domain

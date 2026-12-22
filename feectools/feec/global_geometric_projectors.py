@@ -52,7 +52,7 @@ def _fill_collocation_stencil(M, mat, s, e, p, m):
     """Scatter the non-zeros of a 1D collocation matrix into stencil storage.
 
     `mat` is the dense 1D interpolation/histopolation matrix; only its rows
-    owned by this process (`s <= row <= e`) are written, at the stencil
+    `s <= row <= e` are written (all rows for the Kronecker factors), at the stencil
     offsets `(row - s + m*p, (col + p - row) % ncols)`.
 
     Both the index arithmetic and the value lookup happen on the host, and the
@@ -203,9 +203,9 @@ class GlobalGeometricProjector(metaclass=ABCMeta):
                 ncells = tensorspaces[i].ncells[j]
                 blocks[-1] += [None] # fill blocks with None, fill the diagonals later
 
-                # create a distributed matrix for the current 1d SplineSpace
+                # global 1d matrix (all rows, as required by KroneckerStencilMatrix) for the current SplineSpace
                 domain_decomp = DomainDecomposition([ncells], [periodic])
-                cart_decomp = CartDecomposition(domain_decomp, [n], [[s]], [[e]], [p], [m])
+                cart_decomp = CartDecomposition(domain_decomp, [n], [[0]], [[n - 1]], [p], [m])
                 V_cart = StencilVectorSpace(cart_decomp)
                 M = StencilMatrix(V_cart, V_cart)
 
@@ -221,10 +221,10 @@ class GlobalGeometricProjector(metaclass=ABCMeta):
                     solvercells += [V._interpolator]
                     
                     # make 1D collocation matrix in stencil format
-                    imat_host = _fill_collocation_stencil(M, V.imat, s, e, p, m)
+                    imat_host = _fill_collocation_stencil(M, V.imat, 0, n - 1, p, m)
 
                     # check if stencil matrix was built correctly
-                    assert np.allclose(xp.to_numpy(M.toarray())[int(s):int(e) + 1], imat_host[int(s):int(e) + 1])
+                    assert np.allclose(xp.to_numpy(M.toarray()), imat_host)
 
                     # TODO Fix toarray() for multiplicity m > 1
                     matrixcells += [M.copy()]
@@ -247,10 +247,10 @@ class GlobalGeometricProjector(metaclass=ABCMeta):
                     solvercells += [V._histopolator]
                     
                     # make 1D collocation matrix in stencil format
-                    hmat_host = _fill_collocation_stencil(M, V.hmat, s, e, p, m)
+                    hmat_host = _fill_collocation_stencil(M, V.hmat, 0, n - 1, p, m)
 
                     # check if stencil matrix was built correctly
-                    assert np.allclose(xp.to_numpy(M.toarray())[int(s):int(e) + 1], hmat_host[int(s):int(e) + 1])
+                    assert np.allclose(xp.to_numpy(M.toarray()), hmat_host)
 
                     matrixcells += [M.copy()]
                     
